@@ -1,0 +1,198 @@
+//@version=6
+// ═══════════════════════════════════════════════════════════════════════════
+//  SRB v1 — Support/Resistance Bounce  (معايَرة على XAUUSD ، tick = 0.01$)
+//
+//  الفكرة (كما وصفتها): البوت يقرأ القمم والقيعان تلقائياً ، يبني منها خطوط
+//  دعم/مقاومة ، يفتح صفقة عند ارتداد السعر من الخط ، ويخرج إذا كُسر الخط.
+//  وإضافتك الذكية: بعد كسرٍ يُخسّر صفقة → البوت "يتوقف" حتى يتشكّل نمط جديد.
+//
+//  ⚠ تنبيه تقني: القمة/القاع تُكتشف عبر Pivot ، وتتأكّد بعد N شمعة من حدوثها
+//    (لا يمكن معرفة أنها قمة قبل أن ينزل السعر بعدها). لذلك الخط يظهر متأخراً
+//    N شمعة — وهذا صحيح: يمنع قراءة المستقبل ، والدخول يحدث بعد التأكيد فقط.
+//
+//  ⚠ تنبيه صادق: هذا "منطق ارتداد" (شراء من الدعم) — نفس عائلة MRS التي خسرت
+//    على الذهب لأنه يترند. توقّع تحدّياً مماثلاً ؛ الفرق: يلاشي مستويات فعلية ،
+//    و"توقّف النظام" قد يحميه. إن خسر على الذهب ، نجرّبه على رمز عرضي.
+//
+//  ● بنية موروثة من MFS: ATR مجمّد ، جدول ، تنبيهات ، جلسة.
+//  ● مُركّز على وضع Manual للوضوح التعليمي (لا بروفايلات تلقائية هنا).
+//  ● slippage 15t ، أضِف commission من Properties ، لا حكم قبل ≥100 صفقة/6 أشهر.
+// ═══════════════════════════════════════════════════════════════════════════
+strategy("SRB v1 — S/R Bounce (XAUUSD)",
+     shorttitle = "SRB v1",
+     overlay = true,
+     initial_capital = 10000,
+     default_qty_type = strategy.fixed,
+     default_qty_value = 1,
+     pyramiding = 0,
+     calc_on_every_tick = false,
+     slippage = 15)
+
+RISK_ATR = "ATR (dynamic)"
+RISK_FIX = "Fixed points"
+X_FIX    = "Fixed points"
+X_ATRB   = "ATR-based"
+
+// ═════════════════════ 0 — عام ═════════════════════
+grpGen   = "0 — General"
+botName  = input.string("SRB-v1-A", "Bot name", group = grpGen)
+riskMode = input.string(RISK_ATR, "Risk Mode", options = [RISK_ATR, RISK_FIX], group = grpGen)
+
+// ═════════════════════ 1 — كشف القمم/القيعان ═════════════════════
+grpPiv   = "1 — Pivot detection"
+pivotLen = input.int(10, "N — bars each side of a pivot", minval = 1, group = grpPiv, tooltip = "أكبر = خطوط أقوى وأندر (لكن تأخير أكبر في التأكيد). أصغر = خطوط أكثر وضجيج أكثر.")
+
+// ═════════════════════ 2 — الاقتراب من الخط (الدخول) ═════════════════════
+grpProx  = "2 — Proximity to level"
+xMode    = input.string(X_ATRB, "Proximity mode", options = [X_FIX, X_ATRB], group = grpProx)
+xPts     = input.float(300,  "X — fixed distance (points)", minval = 1, group = grpProx)
+xCoef    = input.float(0.5,  "X — ATR coefficient", minval = 0.1, step = 0.05, group = grpProx, tooltip = "يدخل حين يبتعد السعر عن الخط بأقل من X.")
+
+// ═════════════════════ 3 — توقّف النظام (فكرتك) ═════════════════════
+grpReg   = "3 — Regime pause (after a losing break)"
+usePause = input.bool(true, "Pause after a losing trade until new pivot forms", group = grpReg, tooltip = "بعد خسارة (كسر مستوى) يتوقف البوت حتى تتشكّل قمة/قاع جديدة = فهم النمط الجديد.")
+
+// ═════════════════════ 4 — المخاطر ═════════════════════
+grpRisk  = "4 — Risk"
+atrLen   = input.int(14, "ATR Length", minval = 1, group = grpRisk)
+slCoef   = input.float(1.5, "SL coefficient x ATR", minval = 0.1, step = 0.1, group = grpRisk, tooltip = "SL يُوضع خلف المستوى — فإذا كُسر المستوى فعلاً ، ضُرب الستوب (الكسر = خسارة).")
+rrRatio  = input.float(1.5, "R:R — TP = SL x this", minval = 0.1, step = 0.05, group = grpRisk)
+floorPts = input.float(250, "Spread floor — min SL (points)", minval = 0, group = grpRisk)
+yPoints  = input.float(500, "Y — Fixed SL (points)", minval = 1, group = grpRisk)
+zPoints  = input.float(750, "Z — Fixed TP (points)", minval = 1, group = grpRisk)
+
+// ═════════════════════ 5 — الجلسة ═════════════════════
+grpSess  = "5 — Session"
+useSess  = input.bool(false, "Enable session filter", group = grpSess)
+sessStr  = input.session("0000-2359", "Trading session", group = grpSess)
+sessTz   = input.string("Asia/Jerusalem", "Timezone (IANA)", group = grpSess)
+
+// ═════════════════════ 6 — العرض ═════════════════════
+grpUI     = "6 — Display"
+showTable = input.bool(true, "Show info table", group = grpUI)
+tSizeStr  = input.string("Small", "Table text size", options = ["Tiny", "Small", "Normal"], group = grpUI)
+
+// ═════════════════════ الحسابات ═════════════════════
+point  = syminfo.mintick
+atrVal = ta.atr(atrLen)
+tfSec  = timeframe.in_seconds()
+
+// كشف الـ Pivots — يتأكّد بعد pivotLen شمعة (لا قراءة مستقبل)
+pivHigh = ta.pivothigh(pivotLen, pivotLen)
+pivLow  = ta.pivotlow(pivotLen, pivotLen)
+
+// أحدث مستوى مقاومة (قمة) ودعم (قاع) مؤكّدين
+var float resLevel = na
+var float supLevel = na
+newPivot = (not na(pivHigh)) or (not na(pivLow))
+if not na(pivHigh)
+    resLevel := pivHigh
+if not na(pivLow)
+    supLevel := pivLow
+
+// مسافة الاقتراب
+xDist = xMode == X_ATRB ? xCoef * atrVal : xPts * point
+
+// الجلسة
+sessRelevant = tfSec <= 3600
+inSessRaw    = not na(time(timeframe.period, sessStr, sessTz))
+sessOk       = (not useSess) or (not sessRelevant) or inSessRaw
+
+// ═════════════ توقّف النظام: بعد خسارة → توقّف حتى قمة/قاع جديدة ═════════════
+var bool paused    = false
+var int  lastClosed = 0
+if strategy.closedtrades > lastClosed
+    // هل آخر صفقة مغلقة خاسرة؟
+    if strategy.closedtrades.profit(strategy.closedtrades - 1) < 0
+        paused := true
+    lastClosed := strategy.closedtrades
+// تشكّل نمط جديد (قمة/قاع جديدة) → استئناف
+if usePause and newPivot
+    paused := false
+pauseActive = usePause and paused
+
+// ═════════════ شروط الدخول (ارتداد من المستوى) ═════════════
+// لونغ: السعر قريب من الدعم ومازال فوقه (لم يُكسر بعد)
+nearSup = (not na(supLevel)) and (close >= supLevel) and (close - supLevel <= xDist)
+// شورت: السعر قريب من المقاومة ومازال تحتها
+nearRes = (not na(resLevel)) and (close <= resLevel) and (resLevel - close <= xDist)
+
+longCond  = nearSup and (not pauseActive) and sessOk
+shortCond = nearRes and (not pauseActive) and sessOk
+
+// ═════════════ مسافات المخاطر (تُجمَّد عند الدخول) ═════════════
+floorDist  = floorPts * point
+atrSlRaw   = slCoef * atrVal
+candSlDist = riskMode == RISK_ATR ? math.max(atrSlRaw, floorDist) : yPoints * point
+candSrc    = riskMode == RISK_ATR ? (atrSlRaw >= floorDist ? "ATRxcoef" : "Floor") : "Fixed"
+
+var float  frozenSlDist = na
+var float  frozenTpDist = na
+var string slSource     = "-"
+
+// ═════════════ الدخول + التنبيهات ═════════════
+if strategy.position_size == 0
+    if longCond
+        frozenSlDist := candSlDist
+        frozenTpDist := riskMode == RISK_ATR ? candSlDist * rrRatio : zPoints * point
+        slSource := candSrc
+        strategy.entry("Long", strategy.long)
+        alert(botName + " | LONG bounce @ support " + str.tostring(supLevel, format.mintick) + " | px " + str.tostring(close, format.mintick) + " | SL~" + str.tostring(close - frozenSlDist, format.mintick), alert.freq_once_per_bar_close)
+    else if shortCond
+        frozenSlDist := candSlDist
+        frozenTpDist := riskMode == RISK_ATR ? candSlDist * rrRatio : zPoints * point
+        slSource := candSrc
+        strategy.entry("Short", strategy.short)
+        alert(botName + " | SHORT bounce @ resistance " + str.tostring(resLevel, format.mintick) + " | px " + str.tostring(close, format.mintick) + " | SL~" + str.tostring(close + frozenSlDist, format.mintick), alert.freq_once_per_bar_close)
+
+// ═════════════ الخروج: SL خلف المستوى (كسر = خسارة) + TP بنسبة R:R ═════════════
+if strategy.position_size > 0
+    strategy.exit("Long Exit", from_entry = "Long", stop = strategy.position_avg_price - frozenSlDist, limit = strategy.position_avg_price + frozenTpDist)
+if strategy.position_size < 0
+    strategy.exit("Short Exit", from_entry = "Short", stop = strategy.position_avg_price + frozenSlDist, limit = strategy.position_avg_price - frozenTpDist)
+
+// ═════════════════════ الرسوم ═════════════════════
+plot(resLevel, "Resistance", color = color.new(color.red, 0),   linewidth = 2, style = plot.style_linebr)
+plot(supLevel, "Support",    color = color.new(color.green, 0), linewidth = 2, style = plot.style_linebr)
+
+inPos  = strategy.position_size != 0
+isLong = strategy.position_size > 0
+slLine = inPos ? (isLong ? strategy.position_avg_price - frozenSlDist : strategy.position_avg_price + frozenSlDist) : na
+plot(slLine, "SL level", color = color.new(color.orange, 0), style = plot.style_linebr)
+
+plotshape(strategy.position_size == 0 and longCond,  "Long",  shape.triangleup,   location.belowbar, color.new(color.green, 0), size = size.small)
+plotshape(strategy.position_size == 0 and shortCond, "Short", shape.triangledown, location.abovebar, color.new(color.red, 0),   size = size.small)
+// علامة توقّف النظام
+plotshape(pauseActive and not pauseActive[1], "Paused", shape.xcross, location.top, color.new(color.yellow, 0), size = size.tiny)
+
+// ═════════════════════ لوحة المعلومات ═════════════════════
+txtSize = tSizeStr == "Tiny" ? size.tiny : tSizeStr == "Small" ? size.small : size.normal
+
+var table infoT = table.new(position.top_right, 1, 10, bgcolor = color.new(color.black, 55), border_width = 1, border_color = color.new(color.gray, 75))
+
+if barstate.islast
+    table.clear(infoT, 0, 0, 0, 9)
+    if showTable
+        int r = 0
+        table.cell(infoT, 0, r, botName + "  |  S/R BOUNCE  |  N=" + str.tostring(pivotLen), text_color = color.white, text_size = txtSize, bgcolor = color.new(color.teal, 45))
+        r += 1
+        table.cell(infoT, 0, r, pauseActive ? "STATE: PAUSED (waiting new pivot)" : "STATE: active", text_color = color.white, text_size = txtSize, bgcolor = pauseActive ? color.new(color.red, 25) : color.new(color.green, 45))
+        r += 1
+        table.cell(infoT, 0, r, "Resistance: " + (na(resLevel) ? "-" : str.tostring(resLevel, format.mintick)), text_color = color.new(color.red, 0), text_size = txtSize)
+        r += 1
+        table.cell(infoT, 0, r, "Support: " + (na(supLevel) ? "-" : str.tostring(supLevel, format.mintick)), text_color = color.new(color.lime, 0), text_size = txtSize)
+        r += 1
+        table.cell(infoT, 0, r, "ATR(" + str.tostring(atrLen) + "): " + str.tostring(atrVal, format.mintick) + "   X=" + str.tostring(xDist, format.mintick), text_color = color.white, text_size = txtSize)
+        r += 1
+        table.cell(infoT, 0, r, "Risk: " + (riskMode == RISK_ATR ? "ATR " + str.tostring(slCoef, "#.#") + "x  RR " + str.tostring(rrRatio, "#.#") + "  (" + slSource + ")" : "Fixed Y=" + str.tostring(yPoints, "#")), text_color = color.white, text_size = txtSize)
+        r += 1
+        if inPos
+            table.cell(infoT, 0, r, (isLong ? "LONG" : "SHORT") + " @ " + str.tostring(strategy.position_avg_price, format.mintick) + "  SL " + str.tostring(slLine, format.mintick), text_color = color.yellow, text_size = txtSize)
+            r += 1
+        nT = strategy.closedtrades
+        table.cell(infoT, 0, r, "Closed trades: " + str.tostring(nT) + (nT < 100 ? "  (small sample!)" : ""), text_color = nT < 100 ? color.new(color.red, 0) : color.new(color.lime, 0), text_size = txtSize)
+        r += 1
+        table.cell(infoT, 0, r, "Slippage 15t — commission: Properties", text_color = color.orange, text_size = txtSize)
+        r += 1
+        if tfSec <= 900
+            table.cell(infoT, 0, r, "<=15m: enable Bar Magnifier or results lie", text_color = color.white, text_size = txtSize, bgcolor = color.new(color.orange, 25))

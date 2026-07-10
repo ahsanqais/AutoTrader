@@ -1,0 +1,17 @@
+# Auto Trader — Git Ignore
+.env
+__pycache__/
+*.pyc
+*.pyo
+.pytest_cache/
+*.egg-info/
+dist/
+build/
+.ruff_cache/
+data/raw/
+data/processed/
+data/results/
+*.db
+*.sqlite
+.venv/
+venv/

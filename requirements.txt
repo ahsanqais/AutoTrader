@@ -1,0 +1,33 @@
+# ── البيانات والحساب ──
+# المؤشرات مكتوبة يدوياً بمطابقة Pine v6 في src/strategies/indicators/core.py
+# (لا pandas-ta: تمهيده يختلف عن TradingView، وهو معطّل مع numpy≥2.0).
+pandas>=2.0
+numpy>=1.24
+
+# ── MetaTrader 5 ──
+MetaTrader5>=5.0.45
+
+# ── الذكاء الاصطناعي (DeepSeek API) ──
+openai>=1.0
+
+# ── الإعدادات ──
+python-dotenv>=1.0
+pydantic>=2.0
+pydantic-settings>=2.0
+pyyaml>=6.0
+
+# ── المراقبة ──
+streamlit>=1.30
+plotly>=5.18
+
+# ── التحسين ──
+# محرك الباكتست مخصّص (event-driven، تعبئة M1 داخل الشمعة) — لا vectorbt.
+optuna>=3.5
+joblib>=1.3
+
+# ── HTTP ──
+requests>=2.31
+httpx>=0.25
+
+# ── قاعدة البيانات ──
+sqlalchemy>=2.0

@@ -1,0 +1,266 @@
+//@version=6
+// ═══════════════════════════════════════════════════════════════════════════
+//  MFS v2 — Dynamic Multi-Filter Strategy  (معايَرة على XAUUSD ، tick = 0.01$)
+//
+//  ● Settings Mode:
+//      AUTO   → بروفايل تلقائي حسب الفريم: Scalp (≤15m) / Intraday (≤1h) / Swing (>1h)
+//      MANUAL → كل القيم من المدخلات أدناه (الافتراضيات = بروفايل Intraday)
+//  ● Risk Mode:
+//      ATR    → SL = max(coef × ATR , أرضية السبريد) ، TP = SL × R:R — يُجمَّد عند الدخول
+//      Fixed  → Y/Z نقاط ثابتة (منطق v1 — للمقارنة A/B). يتجاهل وضع Auto عمداً.
+//  ● ثوابت معمارية: الزناد دائماً MACD Cross ، والـ EMA فلتر اتجاه (Direction) دائماً.
+//    S/R فلتر قُرب فقط — لا يفتح صفقة وحده أبداً.
+//  ● صفقة واحدة في الوقت، لا عكس، الخروج حصراً SL/TP (أو نهاية الجلسة إن فُعِّل).
+//
+//  ⚠ بروتوكول الاختبار (اتُّفق عليه — ليس اختيارياً):
+//    1) Slippage مضبوط 15 tick داخل الكود (يحاكي سبريد الذهب) — عدِّله من Properties لو لزم.
+//    2) على فريمات ≤ 15m فعِّل Bar Magnifier من Properties وإلا النتائج غير موثوقة.
+//    3) الحكم الجدي على وضع MANUAL فقط (لتعرف ماذا تختبر بالضبط).
+//    4) لا حكم قبل ≥ 100 صفقة و ≥ 6 أشهر بيانات. تعديل واحد بين كل جولة.
+//  ⚠ التوقيت الصيفي (DST) يُزيح نافذة الجلسة ساعة — راجعها عند تبدُّل التوقيت.
+// ═══════════════════════════════════════════════════════════════════════════
+strategy("MFS v2 — Dynamic Multi-Filter (XAUUSD)",
+     shorttitle = "MFS v2",
+     overlay = true,
+     initial_capital = 10000,
+     default_qty_type = strategy.fixed,
+     default_qty_value = 1,
+     pyramiding = 0,
+     calc_on_every_tick = false,
+     slippage = 15)
+
+// ═════════════════════ ثوابت الأوضاع ═════════════════════
+MODE_AUTO = "Auto (profile by timeframe)"
+MODE_MAN  = "Manual (use inputs below)"
+RISK_ATR  = "ATR (dynamic)"
+RISK_FIX  = "Fixed points (v1 logic)"
+X_FIX     = "Fixed points"
+X_ATRB    = "ATR-based (coef x ATR)"
+
+// ═════════════════════ 0 — عام ═════════════════════
+grpGen  = "0 — General"
+botName = input.string("MFS-v2-A", "Bot name", group = grpGen, tooltip = "Shown in table + alerts. Use different names to tell bot-farm copies apart on the same chart.")
+setMode = input.string(MODE_AUTO, "Settings Mode", options = [MODE_AUTO, MODE_MAN], group = grpGen)
+riskMode = input.string(RISK_ATR, "Risk Mode", options = [RISK_ATR, RISK_FIX], group = grpGen, tooltip = "Fixed always uses Y/Z inputs even in Auto — for A/B testing vs v1 logic.")
+
+// ═════════════════════ 1 — RSI (وضع Manual) ═════════════════════
+grpRSI  = "1 — RSI (Manual mode)"
+useRSI  = input.bool(true,  "Enable RSI condition", group = grpRSI)
+rsiLen  = input.int(14,     "RSI Length", minval = 2, group = grpRSI)
+rsiBuy  = input.float(40.0, "Long when RSI is below",  minval = 1, maxval = 99, group = grpRSI)
+rsiSell = input.float(60.0, "Short when RSI is above", minval = 1, maxval = 99, group = grpRSI)
+
+// ═════════════════════ 2 — EMA اتجاه (وضع Manual) ═════════════════════
+grpMA   = "2 — EMA Direction filter (Manual mode)"
+useMA   = input.bool(true, "Enable EMA condition", group = grpMA)
+fastLen = input.int(50,  "Fast EMA Length", minval = 1, group = grpMA)
+slowLen = input.int(200, "Slow EMA Length", minval = 1, group = grpMA)
+
+// ═════════════════════ 3 — MACD الزناد (وضع Manual) ═════════════════════
+grpMACD  = "3 — MACD trigger (Manual mode)"
+useMACD  = input.bool(true, "Enable MACD condition", group = grpMACD)
+macdFast = input.int(12, "Fast Length",   group = grpMACD)
+macdSlow = input.int(26, "Slow Length",   group = grpMACD)
+macdSig  = input.int(9,  "Signal Length", group = grpMACD)
+
+// ═════════════════════ 4 — الحجم (وضع Manual) ═════════════════════
+grpVol  = "4 — Volume (Manual mode)"
+useVol  = input.bool(true, "Enable Volume condition", group = grpVol)
+volLen  = input.int(20, "N previous candles for average", minval = 1, group = grpVol)
+volMult = input.float(1.3, "Volume must exceed average x", minval = 0.1, step = 0.1, group = grpVol)
+
+// ═════════════════ 5 — دعم/مقاومة يدوي (دائماً من المستخدم) ═════════════════
+grpSR    = "5 — Support / Resistance (always manual — proximity filter only)"
+useSR    = input.bool(false, "Enable S/R proximity condition", group = grpSR)
+supLevel = input.float(0.0, "Support price (Longs near it)",    minval = 0, group = grpSR)
+resLevel = input.float(0.0, "Resistance price (Shorts near it)", minval = 0, group = grpSR)
+xModeIn  = input.string(X_FIX, "X distance mode", options = [X_FIX, X_ATRB], group = grpSR)
+xPoints  = input.float(300,  "X — fixed distance (points)", minval = 0, group = grpSR)
+xAtrCoef = input.float(0.75, "X — ATR coefficient", minval = 0.1, step = 0.05, group = grpSR)
+
+// ═════════════════════ 6 — المخاطر ═════════════════════
+grpRisk   = "6 — Risk"
+atrLen    = input.int(14, "ATR Length", minval = 1, group = grpRisk)
+slCoef    = input.float(1.6,  "SL coefficient x ATR (Manual mode)", minval = 0.1, step = 0.1, group = grpRisk)
+rrRatio   = input.float(1.75, "R:R — TP = SL x this (Manual mode)", minval = 0.1, step = 0.05, group = grpRisk)
+floorPts  = input.float(250, "Spread floor — min SL distance (points)", minval = 0, group = grpRisk, tooltip = "Protects when ATR shrinks (Asian session). SL never smaller than this.")
+yPoints   = input.float(400, "Y — Fixed SL (points, Fixed mode)", minval = 1, group = grpRisk)
+zPoints   = input.float(800, "Z — Fixed TP (points, Fixed mode)", minval = 1, group = grpRisk)
+
+// ═════════════════════ 7 — الجلسة ═════════════════════
+grpSess  = "7 — Session"
+useSess  = input.bool(true, "Enable session filter (Manual mode)", group = grpSess, tooltip = "In Auto mode the filter is forced ON. Self-disables above H1 in both modes.")
+sessStr  = input.session("1500-1900", "Trading session", group = grpSess)
+sessTz   = input.string("Asia/Jerusalem", "Timezone (IANA)", group = grpSess, tooltip = "DST shifts the window by 1 hour — re-check after clock changes.")
+closeEOS = input.bool(false, "Close open position at session end", group = grpSess)
+
+// ═════════════════════ 8 — العرض ═════════════════════
+grpUI     = "8 — Display"
+showTable = input.bool(true, "Show info table", group = grpUI)
+tSizeStr  = input.string("Small", "Table text size", options = ["Tiny", "Small", "Normal"], group = grpUI)
+
+// ═════════════ تحديد البروفايل من الفريم (in_seconds يغطي كل الفريمات) ═════════════
+tfSec      = timeframe.in_seconds()
+isScalp    = tfSec <= 900                      // ≤ 15m
+isIntraday = tfSec > 900 and tfSec <= 3600     // > 15m و ≤ 1h
+isSwing    = tfSec > 3600                      // > 1h
+profileName = isScalp ? "Scalp" : isIntraday ? "Intraday" : "Swing"
+isAuto      = setMode == MODE_AUTO
+
+// ═════════════ القيم الفعّالة: Auto = presets البروفايل ، Manual = المدخلات ═════════════
+// ملاحظة معمارية: أطوال المؤشرات تأتي من البروفايل (presets) وليس من اشتقاق ATR —
+// الـ ATR يشتق «المسافات» فقط (SL/TP/X) لأنها الوحيدة التي تشاركه الوحدة (سعر).
+effUseRSI   = isAuto ? (not isScalp) : useRSI                       // Scalp: RSI OFF
+effRsiLen   = isAuto ? 14 : rsiLen
+effRsiBuy   = isAuto ? 40.0 : rsiBuy
+effRsiSell  = isAuto ? 60.0 : rsiSell
+effUseMA    = isAuto ? true : useMA
+effFastLen  = isAuto ? (isScalp ? 20 : 50)  : fastLen               // Scalp: 20/50 وإلا 50/200
+effSlowLen  = isAuto ? (isScalp ? 50 : 200) : slowLen
+effUseMACD  = isAuto ? true : useMACD
+effMacdFast = isAuto ? 12 : macdFast
+effMacdSlow = isAuto ? 26 : macdSlow
+effMacdSig  = isAuto ? 9  : macdSig
+effUseVol   = isAuto ? (not isSwing) : useVol                       // Swing: Volume OFF
+effVolLen   = isAuto ? 20 : volLen
+effVolMult  = isAuto ? (isScalp ? 1.5 : 1.3) : volMult
+effSlCoef   = isAuto ? (isScalp ? 1.7 : isIntraday ? 1.6 : 1.5) : slCoef
+effRR       = isAuto ? (isScalp ? 1.5 : isIntraday ? 1.75 : 2.0) : rrRatio
+effUseSess  = isAuto ? true : useSess
+
+// ═════════════════════ الحسابات ═════════════════════
+point   = syminfo.mintick
+atrVal  = ta.atr(atrLen)
+rsiVal  = ta.rsi(close, effRsiLen)
+emaFast = ta.ema(close, effFastLen)
+emaSlow = ta.ema(close, effSlowLen)
+[macdLine, sigLine, histLine] = ta.macd(close, effMacdFast, effMacdSlow, effMacdSig)
+macdUp  = ta.crossover(macdLine, sigLine)
+macdDn  = ta.crossunder(macdLine, sigLine)
+avgVolPrev = ta.sma(volume, effVolLen)[1]      // متوسط الشموع السابقة (الحالية مستثناة)
+
+// مسافة X للدعم/المقاومة: نقاط ثابتة أو نسبة من ATR
+xDist = xModeIn == X_ATRB ? xAtrCoef * atrVal : xPoints * point
+
+// ═════════════ الجلسة: تمنع الدخول فقط ، وتعطّل نفسها فوق H1 ═════════════
+sessRelevant = tfSec <= 3600
+inSessRaw    = not na(time(timeframe.period, sessStr, sessTz))
+sessOk       = (not effUseSess) or (not sessRelevant) or inSessRaw
+sessCloseNow = closeEOS and sessRelevant and (not inSessRaw) and inSessRaw[1]   // أول شمعة خارج الجلسة
+
+// ═════════════ الشروط (المطفي = true → لا يمنع الدخول) ═════════════
+rsiLongOk   = (not effUseRSI)  or (rsiVal <= effRsiBuy)
+rsiShortOk  = (not effUseRSI)  or (rsiVal >= effRsiSell)
+maLongOk    = (not effUseMA)   or (emaFast > emaSlow)               // Direction دائماً
+maShortOk   = (not effUseMA)   or (emaFast < emaSlow)
+macdLongOk  = (not effUseMACD) or macdUp                            // Cross دائماً (الزناد)
+macdShortOk = (not effUseMACD) or macdDn
+volOk       = (not effUseVol)  or (volume > avgVolPrev * effVolMult)
+srLongOk    = (not useSR)      or (supLevel > 0 and math.abs(close - supLevel) <= xDist)
+srShortOk   = (not useSR)      or (resLevel > 0 and math.abs(close - resLevel) <= xDist)
+
+// حماية: يلزم شرط اتجاهي واحد على الأقل. S/R ليس اتجاهياً — فلتر قُرب فقط.
+anyDirectional = effUseRSI or effUseMA or effUseMACD
+
+longCond  = anyDirectional and sessOk and rsiLongOk  and maLongOk  and macdLongOk  and volOk and srLongOk
+shortCond = anyDirectional and sessOk and rsiShortOk and maShortOk and macdShortOk and volOk and srShortOk
+
+// ═════════════ مسافات المخاطر المرشَّحة لهذه الشمعة (تُجمَّد فقط عند الدخول) ═════════════
+floorDist  = floorPts * point
+atrSlRaw   = effSlCoef * atrVal
+candSlDist = riskMode == RISK_ATR ? math.max(atrSlRaw, floorDist) : yPoints * point
+candTpDist = riskMode == RISK_ATR ? candSlDist * effRR            : zPoints * point
+candSrc    = riskMode == RISK_ATR ? (atrSlRaw >= floorDist ? "ATRxcoef" : "Floor") : "Fixed"
+
+// متغيرات التجميد — تُكتب مرة واحدة عند الدخول ولا تتغير طوال عمر الصفقة
+var float  frozenAtr    = na
+var float  frozenSlDist = na
+var float  frozenTpDist = na
+var string slSource     = "-"
+
+// ═════════════ إغلاق نهاية الجلسة (خيار مستقل) ═════════════
+if sessCloseNow and strategy.position_size != 0
+    strategy.close_all(comment = "Session end")
+
+// ═════════════ الدخول + التنبيهات (صفقة واحدة ، لا عكس) ═════════════
+if strategy.position_size == 0
+    if longCond
+        frozenAtr    := atrVal
+        frozenSlDist := candSlDist
+        frozenTpDist := candTpDist
+        slSource     := candSrc
+        strategy.entry("Long", strategy.long)
+        // أوامر أولية من سعر الإغلاق — تُعاد صياغتها من سعر التنفيذ الفعلي أدناه
+        strategy.exit("Long Exit", from_entry = "Long", stop = close - frozenSlDist, limit = close + frozenTpDist)
+        alert(botName + " | LONG | " + syminfo.ticker + " @ " + str.tostring(close, format.mintick) + " | SL~" + str.tostring(close - frozenSlDist, format.mintick) + " | TP~" + str.tostring(close + frozenTpDist, format.mintick) + " | " + profileName + " | " + slSource, alert.freq_once_per_bar_close)
+    else if shortCond
+        frozenAtr    := atrVal
+        frozenSlDist := candSlDist
+        frozenTpDist := candTpDist
+        slSource     := candSrc
+        strategy.entry("Short", strategy.short)
+        strategy.exit("Short Exit", from_entry = "Short", stop = close + frozenSlDist, limit = close - frozenTpDist)
+        alert(botName + " | SHORT | " + syminfo.ticker + " @ " + str.tostring(close, format.mintick) + " | SL~" + str.tostring(close + frozenSlDist, format.mintick) + " | TP~" + str.tostring(close - frozenTpDist, format.mintick) + " | " + profileName + " | " + slSource, alert.freq_once_per_bar_close)
+
+// ═════════════ إعادة تثبيت SL/TP من سعر التنفيذ الفعلي (المسافة مجمّدة → لا trailing) ═════════════
+if strategy.position_size > 0 and not sessCloseNow
+    strategy.exit("Long Exit", from_entry = "Long", stop = strategy.position_avg_price - frozenSlDist, limit = strategy.position_avg_price + frozenTpDist)
+if strategy.position_size < 0 and not sessCloseNow
+    strategy.exit("Short Exit", from_entry = "Short", stop = strategy.position_avg_price + frozenSlDist, limit = strategy.position_avg_price - frozenTpDist)
+
+// ═════════════════════ الرسوم ═════════════════════
+plot(effUseMA ? emaFast : na, "Fast EMA", color = color.new(color.orange, 0))
+plot(effUseMA ? emaSlow : na, "Slow EMA", color = color.new(color.blue, 0))
+plot(useSR and supLevel > 0 ? supLevel : na, "Support",    color = color.new(color.green, 0), linewidth = 2, style = plot.style_linebr)
+plot(useSR and resLevel > 0 ? resLevel : na, "Resistance", color = color.new(color.red, 0),   linewidth = 2, style = plot.style_linebr)
+
+inPos  = strategy.position_size != 0
+isLong = strategy.position_size > 0
+slLinePrice = inPos ? (isLong ? strategy.position_avg_price - frozenSlDist : strategy.position_avg_price + frozenSlDist) : na
+tpLinePrice = inPos ? (isLong ? strategy.position_avg_price + frozenTpDist : strategy.position_avg_price - frozenTpDist) : na
+plot(slLinePrice, "SL level", color = color.new(color.red, 0),  style = plot.style_linebr)
+plot(tpLinePrice, "TP level", color = color.new(color.teal, 0), style = plot.style_linebr)
+
+plotshape(strategy.position_size == 0 and longCond,  "Long Signal",  shape.triangleup,   location.belowbar, color.new(color.green, 0), size = size.small)
+plotshape(strategy.position_size == 0 and shortCond, "Short Signal", shape.triangledown, location.abovebar, color.new(color.red, 0),   size = size.small)
+
+// ═════════════════════ لوحة المعلومات ═════════════════════
+txtSize = tSizeStr == "Tiny" ? size.tiny : tSizeStr == "Small" ? size.small : size.normal
+
+rsiTxt  = effUseRSI  ? "ON " + str.tostring(effRsiBuy, "#") + "/" + str.tostring(effRsiSell, "#") : "OFF"
+maTxt   = (effUseMA  ? "ON " : "OFF ") + str.tostring(effFastLen) + "/" + str.tostring(effSlowLen)
+macdTxt = (effUseMACD ? "ON " : "OFF ") + str.tostring(effMacdFast) + "/" + str.tostring(effMacdSlow) + "/" + str.tostring(effMacdSig)
+volTxt  = effUseVol  ? "ON x" + str.tostring(effVolMult, "#.##") : "OFF"
+riskTxt = riskMode == RISK_ATR ? "Risk: ATR  SL=" + str.tostring(effSlCoef, "#.##") + "xATR  RR=" + str.tostring(effRR, "#.##") + "  last: " + slSource : "Risk: Fixed  Y=" + str.tostring(yPoints, "#") + "  Z=" + str.tostring(zPoints, "#") + " pts"
+
+var table infoT = table.new(position.top_right, 1, 12, bgcolor = color.new(color.black, 55), border_width = 1, border_color = color.new(color.gray, 75))
+
+if barstate.islast
+    table.clear(infoT, 0, 0, 0, 11)
+    if showTable
+        int r = 0
+        table.cell(infoT, 0, r, botName + "  |  " + (isAuto ? "AUTO" : "MANUAL") + "  |  " + profileName, text_color = color.white, text_size = txtSize, bgcolor = color.new(color.blue, 55))
+        r += 1
+        if not anyDirectional
+            table.cell(infoT, 0, r, "NO TRIGGER — enable RSI / EMA / MACD", text_color = color.white, text_size = txtSize, bgcolor = color.new(color.red, 20))
+            r += 1
+        table.cell(infoT, 0, r, "ATR(" + str.tostring(atrLen) + "): " + str.tostring(atrVal, format.mintick) + (inPos ? "   frozen: " + str.tostring(frozenAtr, format.mintick) : ""), text_color = color.white, text_size = txtSize)
+        r += 1
+        table.cell(infoT, 0, r, "RSI: " + rsiTxt + "   EMA: " + maTxt, text_color = color.white, text_size = txtSize)
+        r += 1
+        table.cell(infoT, 0, r, "MACD: " + macdTxt + "   Vol: " + volTxt, text_color = color.white, text_size = txtSize)
+        r += 1
+        table.cell(infoT, 0, r, riskTxt, text_color = color.white, text_size = txtSize)
+        r += 1
+        if inPos
+            table.cell(infoT, 0, r, (isLong ? "LONG" : "SHORT") + " @ " + str.tostring(strategy.position_avg_price, format.mintick) + "   SL " + str.tostring(slLinePrice, format.mintick) + "   TP " + str.tostring(tpLinePrice, format.mintick), text_color = color.yellow, text_size = txtSize)
+            r += 1
+        nT = strategy.closedtrades
+        table.cell(infoT, 0, r, "Closed trades: " + str.tostring(nT) + (nT < 100 ? "   (small sample!)" : ""), text_color = nT < 100 ? color.new(color.red, 0) : color.new(color.lime, 0), text_size = txtSize)
+        r += 1
+        table.cell(infoT, 0, r, "1 point = " + str.tostring(point) + "   floor = " + str.tostring(floorPts, "#") + " pts", text_color = color.new(color.silver, 0), text_size = txtSize)
+        r += 1
+        table.cell(infoT, 0, r, "Slippage 15t in code — commission: Properties", text_color = color.orange, text_size = txtSize)
+        r += 1
+        if tfSec <= 900
+            table.cell(infoT, 0, r, "<=15m: enable Bar Magnifier or results lie", text_color = color.white, text_size = txtSize, bgcolor = color.new(color.orange, 25))
